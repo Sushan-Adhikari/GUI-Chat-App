@@ -1,156 +1,107 @@
+import queue
 import socket
+import sys
 import threading
 import tkinter  # it is the GUI of the python, it's part of core python stack
 import tkinter.scrolledtext
-from tkinter import simpledialog
+from tkinter import messagebox, simpledialog
 
-HOST = '127.0.0.1'  # if it is hosted then need to specify the public IP
+# "python3 client.py 192.168.1.20" connects to a server on another computer
+HOST = sys.argv[1] if len(sys.argv) > 1 else '127.0.0.1'
 PORT = 9090
-
-# Client is going to be a class
-# we need objects
 
 
 class Client:
-    # constructing a default constructor
     def __init__(self, host, port):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((host, port))
-        # need a window for the message
-        msg = tkinter.Tk()  # makes the message box pop up
-        msg.withdraw()  # for creating a context
+        # tkinter may only be used by the main thread. The other thread puts what it receives in this queue.
+        self.received = queue.Queue()
 
-        # ask for nickname in a dialog box
-        self.nickname = simpledialog.askstring(
-            "Nickname", "Please choose a nickname", parent=msg)
+        self.win = tkinter.Tk()
+        self.win.withdraw()
+        self.nickname = (simpledialog.askstring('Nickname', 'Please choose a nickname', parent=self.win) or '').strip()
+        if not self.nickname:
+            self.win.destroy()
+            return
+        try:
+            self.sock = socket.create_connection((host, port), timeout=5)
+            self.sock.settimeout(None)
+        except OSError:
+            messagebox.showerror('Chat', f'There is no server at {host}. Start server.py first.', parent=self.win)
+            self.win.destroy()
+            return
 
-        # setting a flag to manipulate the GUI
-        self.gui_done = False
-
-        # flag if everything is running
-        self.running = True
-
-        # Running the threads, one for the GUI and the other for dealing with the server
-        gui_thread = threading.Thread(target=self.gui_loop)
-        receive_thread = threading.Thread(target=self.receive)
-
-        gui_thread.start()
-        receive_thread.start()
+        self.build()
+        threading.Thread(target=self.receive, daemon=True).start()
+        self.show()
+        self.win.mainloop()
 
     # this is going to create the frontend
-    # creating the buttons and other stuff
-    def gui_loop(self):
-        self.win = tkinter.Tk()  # returns a toplevel widget
-        self.win.configure(bg="lightgray")
+    def build(self):
+        self.win.title(f'Chat: {self.nickname}')
+        self.win.deiconify()
 
-        # setting the label to have a lightgray background, otherwise it will be white
-        self.chat_label = tkinter.Label(
-            self.win, text="Chat:", bg="lightgray")  # individual component
-        self.chat_label.config(font=("Arial", 12))
-        self.chat_label.pack(padx=20, pady=5)
+        # the chat history, nobody can edit it
+        self.text_area = tkinter.scrolledtext.ScrolledText(self.win, font=('Arial', 14), state='disabled', wrap='word', width=48, height=18)
+        self.text_area.pack(padx=16, pady=(16, 8), fill='both', expand=True)
 
-        # we want to have the text area now to see the chat history
-        # self.win defines that the widget is to be used
-        self.text_area = tkinter.scrolledtext.ScrolledText(self.win)
-        self.text_area.pack(padx=20, pady=5)
-        # Defining that the messages in the history area can't be edited
-        # consequence: can't alter the stylings of the messages in the history
-        self.text_area.config(state='disabled')
-        # need to make it default(enable) again to style it
+        row = tkinter.Frame(self.win)
+        row.pack(padx=16, pady=(0, 16), fill='x')
+        self.input_area = tkinter.Entry(row, font=('Arial', 14))
+        self.input_area.pack(side='left', fill='x', expand=True, padx=(0, 8))
+        self.input_area.bind('<Return>', self.write)
+        self.input_area.focus()
+        self.send_button = tkinter.Button(row, text='Send', command=self.write, font=('Arial', 14))
+        self.send_button.pack(side='right')
 
-        # Label for message area
-        self.msg_label = tkinter.Label(
-            self.win, text="Message:", bg="lightgray")  # individual component
-        self.msg_label.config(font=("Arial", 12))
-        self.msg_label.pack(padx=20, pady=5)
+        # To define what to do after we close the window
+        self.win.protocol('WM_DELETE_WINDOW', self.stop)
 
-        # Area for the message
-        self.input_area = tkinter.Text(self.win, height=3)
-        self.input_area.pack(padx=20, pady=5)
-
-        # For the send button
-        self.send_button = tkinter.Button(
-            self.win, text="Send", command=self.write)
-        self.send_button.config(font=("Arial", 12))
-        self.send_button.pack(padx=20, pady=5)
-
-        # setting the flag of the GUI to done
-        self.gui_done = True
-
-        # To define what to do after we close the  window
-        self.win.protocol("WM_DELETE_WINDOW", self.stop)
-
-        self.win.mainloop()  # calls the mainloop of Tk
-
-    # write function defined
-    def write(self):
-        # we can set the nickname from the client side as well as server side
-        # 1.0 meaning starting from the beginning of the text to the end
-        message = self.input_area.get('1.0', 'end')
-
-        # send the message through the socket
-        self.sock.send(message.encode('utf-8'))
-
-        # After entering need to clear the text box
-        self.input_area.delete('1.0', 'end')
+    def write(self, event=None):
+        message = self.input_area.get().strip()
+        if not message:
+            return
+        try:
+            self.sock.sendall(f'{message}\n'.encode('utf-8'))
+            self.input_area.delete(0, 'end')
+        except OSError:
+            self.received.put(None)
 
     # function for stopping(what to do when widget is closed)
     def stop(self):
-        # set running flag to false
-        self.running = False
-
-        # destroy the tkinter widget after the main loop updates
-        self.win.after(1, self.win.destroy)
-
-        # close the socket
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # the connection is already gone
         self.sock.close()
+        self.win.destroy()
 
-        # exit
-        exit(0)
-    # Function for dealing with the server
-
+    # Function for dealing with the server, runs in its own thread
     def receive(self):
+        try:
+            with self.sock.makefile('r', encoding='utf-8', errors='replace') as lines:
+                for line in lines:
+                    # if the server is asking for nickname
+                    if line == 'NICK\n':
+                        self.sock.sendall(f'{self.nickname}\n'.encode('utf-8'))
+                    else:
+                        self.received.put(line)
+        except (OSError, ValueError):
+            pass
+        self.received.put(None)  # no more messages
 
-        # while the gui is running
-        while self.running:
-            try:
-                # receive a message from the server via socket
-                message = self.sock.recv(1024).decode('utf-8')
-
-                # if the server is asking for nickname
-                if message == "Nickname: ":
-                    self.sock.send(self.nickname.encode('utf-8'))
-
-                # if it isn't asking for nickname
-                else:
-
-                    # if gui is all loaded
-                    if self.gui_done:
-                        # change the state of the text_area to normal
-                        self.text_area.config(state='normal')
-
-                        # insert the message that the client has typed at the end
-                        self.text_area.insert(
-                            'end', message)
-
-                        # Always scroll down to the end
-                        self.text_area.yview('end')
-
-                        # Need to disable the text_area again
-                        self.text_area.config(state='disabled')
-
-            except ConnectionAbortedError:
-                # if connection is aborted
-                break
-            except:
-                # any other type of error
-                print("Error")
-
-                # close the socket
-                self.sock.close()
-
-                break
+    # Ten times a second the main thread shows what has arrived
+    def show(self):
+        while not self.received.empty():
+            message = self.received.get()
+            if message is None:
+                message = 'The connection to the server is closed.\n'
+                self.send_button.config(state='disabled')
+            self.text_area.config(state='normal')
+            self.text_area.insert('end', message)
+            self.text_area.yview('end')
+            self.text_area.config(state='disabled')
+        self.win.after(100, self.show)
 
 
-# making an object
-client = Client(HOST, PORT)
+if __name__ == '__main__':
+    Client(HOST, PORT)

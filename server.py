@@ -3,21 +3,16 @@
 # It just broadcasts messages
 
 import socket
+import sys
 import threading
 
-# for using it over the internet, specify your private IP(from ipconffig or ifconfig)
+# Only this computer can connect to 127.0.0.1
+# Start with "python3 server.py 0.0.0.0" to let others in your network connect
 HOST = '127.0.0.1'
-# For connecting from a user you need your public IP
-# can find it in myip.is
 PORT = 9090
 
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-server.bind((HOST, PORT))  # we need a tuple here
-
-server.listen()
-
-clients = []  # empty list of clients at first
-nicknames = []  # nicknames for client to chat
+clients = {}  # the socket of every person and the nickname
+lock = threading.Lock()  # several threads use the list of clients at the same time
 
 # we need to run three different functions in parallel(multithreading)
 
@@ -25,70 +20,67 @@ nicknames = []  # nicknames for client to chat
 
 
 def broadcast(message):
-    for client in clients:
-        client.send(message.encode('utf-8'))
+    with lock:
+        everybody = list(clients)
+    for client in everybody:
+        try:
+            client.sendall(f'{message}\n'.encode('utf-8'))
+        except OSError:
+            pass  # this person has just left, their own thread cleans up
 
 # Another function will define how to handle the client once connected
 
 
 def handle(client):
-    while True:
-        try:
-            # If the client is connected then
-            message = client.recv(1024).decode('utf-8')
-            # since the nicknames and clients are on the same index in their respective tuples
-            print(f"{nicknames[clients.index(client)]} says {message}")
-            broadcast(f'{nicknames[clients.index(client)]}: {message}')
-        except:
-            # If the client gets disconnected or any error occurs
-            index = clients.index(client)
-            # remove the client
-            clients.remove(client)
-            # close the connection from the client
-            client.close()
-
-            # now remove the nickname
-            nickname = nicknames[index]
-            print(f"{nickname} has left the chat!")
-            nicknames.remove(nickname)
-            break
+    nickname = None
+    try:
+        # Every message is one line. Reading line by line keeps two quick messages apart.
+        with client, client.makefile('r', encoding='utf-8', errors='replace') as lines:
+            client.sendall('NICK\n'.encode('utf-8'))
+            nickname = lines.readline(100).strip()
+            if not nickname:
+                return
+            with lock:
+                clients[client] = nickname
+            print(f'{nickname} has joined the chat')
+            broadcast(f'{nickname} has joined the chat')
+            for line in lines:
+                if line.strip():
+                    broadcast(f'{nickname}: {line.strip()}')
+    except OSError:
+        pass  # the connection was lost
+    finally:
+        with lock:
+            joined = clients.pop(client, None)
+        if joined:
+            print(f'{nickname} has left the chat')
+            broadcast(f'{nickname} has left the chat')
 
 
 # Another function would continuously listen for new connections
-# It would receive connections
 # It has to run on the main thread as once receiving connections is stopped, other threads should also be stopped
-def receive():
+def receive(server):
     while True:
-        # The server has to accept new connections continuously
-        client, address = server.accept()
-        # we establish a socket with the client
-        # The client is the socket and address is address of the connection
-        # address has to be typecasted to string
-        print(f"Connected with{str(address)}")
-        # whenever we send something from the server we send it to the client via the socket
-        client.send("Nickname: ".encode('utf-8'))
-        # receiving 1024 bytes as a response from the client
-        nickname = client.recv(1024).decode('utf-8')
-        # need to include the nickname of the client in the  nicknames tuple
-        nicknames.append(nickname)
-        # Also need to know the socket for the connection
-        clients.append(client)
-        # notice one thing that the nickname and client end up in their respective tuple in the same position
-        # we can use index to see which nickname belongs to which client
-
-        # Displaying the nickname of the client
-        print(f"Nickname of the client is: {nickname}")
-        # Let others know that a person  with a specific nickname has joined the chat
-        # broadcast(f"{nickname} connected to the server!\n")
-        # Just an acknowledgement to the respective client by the server
-        client.send("connected to the server.".encode('utf-8'))
-
-        # now it is time to send the client to the handle function
-        # using threading for this purpose
-        # The reason for comma is that it requires a tuple
-        thread = threading.Thread(target=handle, args=(client,))
-        thread.start()
+        try:
+            client, address = server.accept()
+        except OSError:
+            break  # the server was closed
+        # The nickname is asked in the new thread, so that one slow person does not block the others
+        threading.Thread(target=handle, args=(client,), daemon=True).start()
 
 
-print("Server running.....")
-receive()
+def start(host=HOST, port=PORT):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((host, port))  # we need a tuple here
+    server.listen()
+    return server
+
+
+if __name__ == '__main__':
+    server = start(*sys.argv[1:2])
+    print('Server running.....')
+    try:
+        receive(server)
+    except KeyboardInterrupt:
+        print('Server stopped')
